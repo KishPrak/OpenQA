@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 import numpy as np
 
-from evaluate import coverage_losses, evaluate_handoffs, passage_scores, question_splits, tune_stopping
+from evaluate import coverage_losses, evaluate_handoffs, passage_scores, question_splits, summarize, tune_stopping
 from retrievers.hyperlinks import HyperlinkRetriever, link_titles
 from retrievers.oracle import label_state
 from retrievers.policy import AdaptiveRetriever, predict_action
@@ -28,6 +28,18 @@ class RetrievalTests(unittest.TestCase):
         self.assertTrue(extra["all_gold_found"])
         self.assertEqual(extra["passage_f1"], 0.8)
         self.assertEqual(passage_scores([1, 2], [])["passage_f1"], 0)
+
+    def test_summary_scores_the_first_two_passages_in_retrieval_order(self):
+        row = {"id": "q", "question": "Question?"}
+        passages = [{"id": id, "title": str(id)} for id in (1, 2, 3)]
+        trace = [{"searched": True, "returned_ids": [1, 2, 3]}]
+        result = {"trace": trace, "passages": passages, "stop_reason": "max_hops"}
+        summary = summarize(evaluate_handoffs([(row, result, {1, 3})]))
+
+        self.assertEqual(summary["top2_passage_em"], 0)
+        self.assertEqual(summary["top2_passage_f1"], 0.5)
+        self.assertEqual(summary["passage_f1"], 0.8)
+        self.assertEqual(summary["complete_evidence"], 1)
 
     def test_links_are_outgoing_and_exclude_observed_passages(self):
         self.assertEqual(link_titles(['A <a href="Target%20page%23part">mention</a>']), {"target page"})

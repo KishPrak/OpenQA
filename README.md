@@ -30,18 +30,21 @@
 
 We set aside 500 HotpotQA questions from training. All methods used the same passage collection. The adaptive models shown here trained on 1,000 questions.
 
-Passage EM requires the passages seen at stopping to match the gold set exactly. Passage F1 gives partial credit and counts extra passages. The “All gold found” column counts questions where both supporting passages were seen, even with extras.
+Top-two passage EM and F1 compare the first two passages in retrieval order with the two gold passages. EM requires an exact match. All-passage F1 and all-gold coverage score every passage seen before stopping.
 
-| Method | Passage EM | Passage F1 | All gold found | Average hops | Average passages seen |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BM25 | 0.00% | 17.48% | 54.6% | 3.00 | 15.00 |
-| Dense | 0.00% | 14.07% | 33.0% | 3.00 | 15.00 |
-| Adaptive, fixed hops | 0.00% | 17.13% | 52.0% | 3.00 | 15.00 |
-| Adaptive with links, fixed hops | 0.00% | 18.90% | 66.4% | 3.00 | 14.95 |
-| Adaptive, early stop at 0.5 | 0.00% | 25.01% | 47.8% | 2.27 | 11.33 |
-| Adaptive, tuned early stop at 0.999 | 0.00% | 17.67% | 51.8% | 2.96 | 14.79 |
-| Adaptive with links, early stop at 0.5 | 0.00% | 26.30% | 59.0% | 2.27 | 11.31 |
-| Adaptive with links, tuned early stop at 0.999 | 0.00% | 18.98% | 66.4% | 2.99 | 14.92 |
+| Method | Top-two passage EM | Top-two passage F1 | All-passage F1 | All gold found | Average hops | Average passages seen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 24.00% | 55.60% | 17.48% | 54.6% | 3.000 | 15.00 |
+| Dense | 13.80% | 45.00% | 14.07% | 33.0% | 3.000 | 15.00 |
+| Adaptive, fixed hops | 22.60% | 53.50% | 17.13% | 52.0% | 3.000 | 15.00 |
+| Adaptive with links, fixed hops | 22.20% | 53.10% | 18.90% | 66.4% | 3.000 | 14.95 |
+| Adaptive, early stop at 0.5 | 22.60% | 53.30% | 25.01% | 47.8% | 2.266 | 11.33 |
+| Adaptive, tuned early stop at 0.999 | 22.60% | 53.50% | 17.67% | 51.8% | 2.958 | 14.79 |
+| Adaptive with links, early stop at 0.5 | 21.80% | 52.60% | 26.30% | 59.0% | 2.268 | 11.31 |
+| Adaptive with links, replay at 0.95 | 22.20% | 53.00% | 20.67% | 65.0% | 2.836 | 14.13 |
+| Adaptive with links, tuned early stop at 0.999 | 22.20% | 53.10% | 18.98% | 66.4% | 2.994 | 14.92 |
+
+The 0.95 row replays the same hyperlink retrieval traces at a lower stop cutoff. Compared with 0.999, it saves 79 searches across the 500 questions and finds both gold passages for seven fewer questions.
 
 Under the same three-hop budget, the link policy followed at least one link on 309 of the 500 questions. It uses the original outgoing links from the [HotpotQA Wikipedia abstracts](https://hotpotqa.github.io/wiki-readme.html). Both policies retrieve from the same passage collection.
 

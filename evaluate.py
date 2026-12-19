@@ -78,10 +78,13 @@ def handoff(row, result, gold_ids, threshold=None):
 
 
 def summarize(records):
+    top_two = [passage_scores(row["gold_ids"], [p["id"] for p in row["observedPassages"][:2]]) for row in records]
     return {
         "questions": len(records),
         "passage_em": mean(row["passage_em"] for row in records),
         "passage_f1": mean(row["passage_f1"] for row in records),
+        "top2_passage_em": mean(scores["passage_em"] for scores in top_two),
+        "top2_passage_f1": mean(scores["passage_f1"] for scores in top_two),
         "gold_recall": mean(row["gold_recall"] for row in records),
         "complete_evidence": mean(row["all_gold_found"] for row in records),
         "mean_hops": mean(row["noHops"] for row in records),
