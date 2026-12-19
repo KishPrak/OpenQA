@@ -6,13 +6,16 @@ from tqdm import tqdm
 
 from retrievers.corpus import HOTPOT_REVISION, parquet_to_rows
 from retrievers.dense import ENCODER_REVISION
-from retrievers.oracle import build_training_dataset, load_gold_passages
+from retrievers.oracle import TRAINING_DATA_PATH, build_training_dataset, load_gold_passages
 from retrievers.policy import AdaptiveRetriever, save_policies, train_policies
 
 SPLITS_PATH = Path("data/question_splits.json")
 RESULTS_PATH = Path("data/retrieval_results.jsonl")
 SUMMARY_PATH = Path("data/retrieval_summary.json")
 SETTINGS_PATH = Path("data/retrieval_settings.json")
+LINK_TRAINING_PATH = Path("data/hyperlink_training_examples.jsonl")
+LINK_RESULTS_PATH = Path("data/hyperlink_results.jsonl")
+LINK_SUMMARY_PATH = Path("data/hyperlink_summary.json")
 THRESHOLDS = (0.3, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.97, 0.99, 0.995, 0.999)
 
 
@@ -33,6 +36,19 @@ def question_splits(rows, train_size, tuning_size, report_size, seed=42):
     }
 
 
+def passage_scores(gold_ids, observed_ids):
+    gold = set(gold_ids)
+    observed = set(observed_ids)
+    hits = len(gold & observed)
+    total = len(gold) + len(observed)
+    return {
+        "passage_em": gold == observed,
+        "passage_f1": 2 * hits / total if total else 1.0,
+        "gold_recall": hits / len(gold) if gold else 1.0,
+        "all_gold_found": gold.issubset(observed)
+    }
+
+
 def handoff(row, result, gold_ids, threshold=None):
     observed_ids = []
     trace = []
@@ -49,7 +65,6 @@ def handoff(row, result, gold_ids, threshold=None):
             observed_ids.extend(step["returned_ids"])
 
     passages = {p["id"]: p["title"] for p in result["passages"]}
-    hits = len(gold_ids.intersection(observed_ids))
     return {
         "id": row["id"],
         "question": row["question"],
@@ -57,8 +72,7 @@ def handoff(row, result, gold_ids, threshold=None):
         "noHops": noHops,
         "observedPassages": [{"id": id, "title": passages[id]} for id in observed_ids],
         "gold_ids": sorted(gold_ids),
-        "gold_recall": hits / len(gold_ids),
-        "all_gold_found": hits == len(gold_ids),
+        **passage_scores(gold_ids, observed_ids),
         "trace": trace
     }
 
@@ -66,6 +80,8 @@ def handoff(row, result, gold_ids, threshold=None):
 def summarize(records):
     return {
         "questions": len(records),
+        "passage_em": mean(row["passage_em"] for row in records),
+        "passage_f1": mean(row["passage_f1"] for row in records),
         "gold_recall": mean(row["gold_recall"] for row in records),
         "complete_evidence": mean(row["all_gold_found"] for row in records),
         "mean_hops": mean(row["noHops"] for row in records),
@@ -125,7 +141,10 @@ def run_experiment(corpus, bm25, dense, train_sizes, tuning_size, report_size, t
         max(train_sizes), tuning_size, report_size
     )
     write_json(SPLITS_PATH, splits)
-    build_training_dataset(corpus, bm25, dense, questions=[row["question"] for row in splits["train"]])
+    build_training_dataset(
+        corpus, bm25, dense, questions=[row["question"] for row in splits["train"]],
+        top_k=top_k, max_hops=max_hops
+    )
     models = train_policies(dense, train_sizes)
     gold = load_gold_passages()
 
@@ -153,35 +172,66 @@ def run_experiment(corpus, bm25, dense, train_sizes, tuning_size, report_size, t
 
         for size, (stopping_model, retrieval_model) in models.items():
             adaptive = AdaptiveRetriever(corpus, bm25, dense, stopping_model, retrieval_model)
-            tuning = retrieval_runs(adaptive, splits["tuning"], gold, top_k, max_hops, f"Tuning {size}")
-            threshold, tuning_metrics = tune_stopping(tuning)
-            reporting = retrieval_runs(adaptive, splits["report"], gold, top_k, max_hops, f"Reporting {size}")
-            fixed = evaluate_handoffs(reporting)
-            report = {}
-            methods = {"adaptive_fixed": None, "adaptive_stop_0.5": 0.5}
-            if threshold is not None:
-                methods["adaptive_stop_tuned"] = threshold
-
-            for method, candidate in methods.items():
-                records = fixed if candidate is None else evaluate_handoffs(reporting, candidate)
-                report[method] = {**summarize(records), "coverage_loss_ids": coverage_losses(fixed, records)}
-                for record in records:
-                    output.write(json.dumps({"method": method, "train_size": size, **record}) + "\n")
-
-            tuned = report.get("adaptive_stop_tuned")
-            default = None
-            if tuned and not tuned["coverage_loss_ids"] and tuned["mean_hops"] < report["adaptive_fixed"]["mean_hops"]:
-                default = threshold
-            summaries[size] = {
-                "tuned_threshold": threshold,
-                "default_threshold": default,
-                "tuning": tuning_metrics,
-                "report": report
-            }
-            print(f"{size} questions: tuned threshold={threshold}, default threshold={default}", flush=True)
+            summaries[size] = evaluate_policy(adaptive, splits, gold, top_k, max_hops, size, output)
 
     settings["threshold"] = summaries[max(train_sizes)]["default_threshold"]
     save_policies(*models[max(train_sizes)])
     write_json(SETTINGS_PATH, settings)
     write_json(SUMMARY_PATH, {"settings": settings, "baselines": baselines, "adaptive": summaries})
     print(f"Results: {SUMMARY_PATH} and {RESULTS_PATH}")
+
+
+def evaluate_policy(adaptive, splits, gold, top_k, max_hops, size, output, prefix="adaptive"):
+    tuning = retrieval_runs(adaptive, splits["tuning"], gold, top_k, max_hops, f"Tuning {prefix} {size}")
+    threshold, tuning_metrics = tune_stopping(tuning)
+    reporting = retrieval_runs(adaptive, splits["report"], gold, top_k, max_hops, f"Reporting {prefix} {size}")
+    fixed = evaluate_handoffs(reporting)
+    report = {}
+    methods = {f"{prefix}_fixed": None, f"{prefix}_stop_0.5": 0.5}
+    if threshold is not None:
+        methods[f"{prefix}_stop_tuned"] = threshold
+
+    for method, candidate in methods.items():
+        records = fixed if candidate is None else evaluate_handoffs(reporting, candidate)
+        scores = summarize(records)
+        if prefix == "with_links":
+            counts = [
+                sum(step["searched"] and step["action"] == "link" for step in record["trace"])
+                for record in records
+            ]
+            scores["link_hops"] = sum(counts)
+            scores["questions_using_links"] = sum(count > 0 for count in counts)
+        report[method] = {**scores, "coverage_loss_ids": coverage_losses(fixed, records)}
+        for record in records:
+            output.write(json.dumps({"method": method, "train_size": size, **record}) + "\n")
+
+    tuned = report.get(f"{prefix}_stop_tuned")
+    default = None
+    if tuned and not tuned["coverage_loss_ids"] and tuned["mean_hops"] < report[f"{prefix}_fixed"]["mean_hops"]:
+        default = threshold
+    print(f"{prefix} {size}: tuned threshold={threshold}, default threshold={default}", flush=True)
+    return {
+        "tuned_threshold": threshold,
+        "default_threshold": default,
+        "tuning": tuning_metrics,
+        "report": report
+    }
+
+
+def run_link_ablation(corpus, bm25, dense, links):
+    splits = json.loads(SPLITS_PATH.read_text(encoding="utf-8"))
+    settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    top_k, max_hops = settings["top_k"], settings["max_hops"]
+    size = len(splits["train"])
+    build_training_dataset(
+        corpus, bm25, dense, questions=[row["question"] for row in splits["train"]],
+        links=links, path=LINK_TRAINING_PATH, previous_path=TRAINING_DATA_PATH, top_k=top_k, max_hops=max_hops
+    )
+    models = train_policies(dense, (size,), LINK_TRAINING_PATH)[size]
+    adaptive = AdaptiveRetriever(corpus, bm25, dense, *models, links=links)
+    with open(LINK_RESULTS_PATH, "w", encoding="utf-8") as output:
+        metrics = evaluate_policy(adaptive, splits, load_gold_passages(), top_k, max_hops, size, output, "with_links")
+    save_policies(*models, suffix="_links")
+    settings["threshold"] = metrics["default_threshold"]
+    write_json(LINK_SUMMARY_PATH, {"settings": settings, "graph": links.stats, **metrics})
+    print(f"Results: {LINK_SUMMARY_PATH} and {LINK_RESULTS_PATH}")

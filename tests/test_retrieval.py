@@ -1,8 +1,11 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import numpy as np
 
-from evaluate import coverage_losses, evaluate_handoffs, question_splits, tune_stopping
-from retrievers.policy import AdaptiveRetriever
+from evaluate import coverage_losses, evaluate_handoffs, passage_scores, question_splits, tune_stopping
+from retrievers.hyperlinks import HyperlinkRetriever, link_titles
+from retrievers.oracle import label_state
+from retrievers.policy import AdaptiveRetriever, predict_action
 
 BATHURST = "What is the length of the track where the 2013 Liqui Moly Bathurst 12 Hour was staged?"
 
@@ -16,6 +19,41 @@ class Retriever:
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_passage_scores_penalize_extra_passages(self):
+        exact = passage_scores([1, 2], [2, 1, 2])
+        self.assertTrue(exact["passage_em"])
+        self.assertEqual(exact["passage_f1"], 1)
+        extra = passage_scores([1, 2], [2, 1, 3])
+        self.assertFalse(extra["passage_em"])
+        self.assertTrue(extra["all_gold_found"])
+        self.assertEqual(extra["passage_f1"], 0.8)
+        self.assertEqual(passage_scores([1, 2], [])["passage_f1"], 0)
+
+    def test_links_are_outgoing_and_exclude_observed_passages(self):
+        self.assertEqual(link_titles(['A <a href="Target%20page%23part">mention</a>']), {"target page"})
+        links = HyperlinkRetriever.__new__(HyperlinkRetriever)
+        links.graph = {1: {2, 3}, 2: {4}}
+        self.assertEqual(links.candidate_ids(set()), set())
+        self.assertEqual(links.candidate_ids({1, 2}), {3, 4})
+        self.assertEqual(links.candidate_ids({3}), set())
+
+    def test_oracle_labels_a_link_that_finds_missing_evidence(self):
+        corpus = {1: {"id": 1, "title": "Source"}}
+        links = Mock()
+        links.rank_ids.return_value = [3]
+        state = label_state("Question?", {1}, {1, 3}, corpus, Retriever([2]), Retriever([4]), links=links)
+        self.assertEqual(state["label"], "link")
+        self.assertEqual(state["link_reward"], 1)
+
+    def test_router_skips_link_when_no_target_is_available(self):
+        stop = Mock()
+        stop.predict_proba.return_value = np.array([[0.9, 0.1]])
+        router = Mock(classes_=np.array(["bm25", "dense", "link"]))
+        router.predict.return_value = ["link"]
+        router.predict_proba.return_value = np.array([[0.1, 0.2, 0.7]])
+        self.assertEqual(predict_action(np.zeros(1), stop, router, link_available=True)[0], "link")
+        self.assertEqual(predict_action(np.zeros(1), stop, router, link_available=False)[0], "dense")
+
     def test_bathurst_handoff(self):
         corpus = {
             id: {"id": id, "title": title, "sentences": []}

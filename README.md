@@ -23,18 +23,26 @@
    python main.py run "What is the length of the track where the 2013 Liqui Moly Bathurst 12 Hour was staged?"
    ```
 
-6. To repeat the experiment, run `python main.py experiment`.
+6. Run `python main.py run "Your question" --links` to let the policy choose BM25, dense retrieval, or a link in a passage it has found. This downloads the link graph with the models.
+7. To repeat the experiments, run `python main.py experiment` or `python main.py ablate-links`.
 
 ## Results
 
 We set aside 500 HotpotQA questions from training. All methods used the same passage collection. The adaptive models shown here trained on 1,000 questions.
 
-| Method | All supporting passages found | Supporting passages found | Average hops | Average passages seen |
-| --- | ---: | ---: | ---: | ---: |
-| BM25 | 54.6% | 74.3% | 3.00 | 15.00 |
-| Dense | 33.0% | 59.8% | 3.00 | 15.00 |
-| Adaptive, fixed hops | 52.0% | 72.8% | 3.00 | 15.00 |
-| Adaptive, early stop at 0.5 | 47.8% | 70.0% | 2.27 | 11.33 |
-| Adaptive, tuned early stop at 0.999 | 51.8% | 72.7% | 2.96 | 14.79 |
+Passage EM requires the passages seen at stopping to match the gold set exactly. Passage F1 gives partial credit and counts extra passages. The “All gold found” column counts questions where both supporting passages were seen, even with extras.
 
-The tuned stop missed complete evidence on one question that the fixed-hop run covered, so the release keeps the fixed hop budget. The [per-question results](https://huggingface.co/datasets/KishPrak/openqa-aiso-retrieval/resolve/e38db4bc6cd5ec967394b5be3655e35ebb650474/data/retrieval_results.jsonl) include `noHops` and `observedPassages`.
+| Method | Passage EM | Passage F1 | All gold found | Average hops | Average passages seen |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 0.00% | 17.48% | 54.6% | 3.00 | 15.00 |
+| Dense | 0.00% | 14.07% | 33.0% | 3.00 | 15.00 |
+| Adaptive, fixed hops | 0.00% | 17.13% | 52.0% | 3.00 | 15.00 |
+| Adaptive with links, fixed hops | 0.00% | 18.90% | 66.4% | 3.00 | 14.95 |
+| Adaptive, early stop at 0.5 | 0.00% | 25.01% | 47.8% | 2.27 | 11.33 |
+| Adaptive, tuned early stop at 0.999 | 0.00% | 17.67% | 51.8% | 2.96 | 14.79 |
+| Adaptive with links, early stop at 0.5 | 0.00% | 26.30% | 59.0% | 2.27 | 11.31 |
+| Adaptive with links, tuned early stop at 0.999 | 0.00% | 18.98% | 66.4% | 2.99 | 14.92 |
+
+Under the same three-hop budget, the link policy followed at least one link on 309 of the 500 questions. It uses the original outgoing links from the [HotpotQA Wikipedia abstracts](https://hotpotqa.github.io/wiki-readme.html). Both policies retrieve from the same passage collection.
+
+The per-question results include `noHops` and `observedPassages`. [BM25, dense, and adaptive results](https://huggingface.co/datasets/KishPrak/openqa-aiso-retrieval/resolve/0c06593e8bdeaf36109c626831461c12e7ec1f78/data/retrieval_results.jsonl) · [Hyperlink results](https://huggingface.co/datasets/KishPrak/openqa-aiso-retrieval/resolve/0c06593e8bdeaf36109c626831461c12e7ec1f78/data/hyperlink_results.jsonl)
