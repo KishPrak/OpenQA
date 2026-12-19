@@ -1,104 +1,71 @@
-"""Essential functionality: frozen MiniLM encoding and exact FAISS retrieval.
-
-Optional optimisations: batch corpus encoding and persist the Flat index. A
-restart opens the existing vectors instead of re-encoding 509,300 paragraphs.
-The policy can also read vector 123 from this index for evidence passage 123.
-"""
-
-from itertools import batched
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
 import faiss
-import numpy as np
+from sentence_transformers import SentenceTransformer
 import torch
+import sys
+from itertools import batched
+from functools import lru_cache
+import numpy as np
+from tqdm import tqdm
+from math import ceil
 
-from retrievers.corpus import read_json, write_json
+ENCODER_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 
+def get_encoder():
+    if torch.cuda.is_available():
+        device = "cuda"
+    else:
+        device = "cpu"
+    model = SentenceTransformer(
+	    "sentence-transformers/all-MiniLM-L6-v2", #its fine to keep this at 256 subwords for now
+        revision=ENCODER_REVISION,
+        device = device
+	)
+    print(f"Using device: {device}", file=sys.stderr)
+    return model
 
-MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-
-
-def load_encoder(device="auto"):
-    """Load the same encoder revision for build, training, and inference."""
-    from huggingface_hub import try_to_load_from_cache
-    from sentence_transformers import SentenceTransformer
-
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cpu":
-        torch.set_num_threads(min(torch.get_num_threads(), 4))
-    cached = try_to_load_from_cache(MODEL, "model.safetensors", revision=MODEL_REVISION)
-    source = str(Path(cached).parent) if isinstance(cached, str) else MODEL
-    return SentenceTransformer(source, revision=MODEL_REVISION, device=device)
-
-
-def encode(model, texts, batch_size=64):
-    """Convert text into normalized, contiguous float32 search vectors."""
-    vectors = model.encode(
-        texts, batch_size=batch_size, normalize_embeddings=True,
-        convert_to_numpy=True, show_progress_bar=False,
+def build_dense_index(corpus, path, batch_size=64):
+    encoder =  get_encoder()
+    index = faiss.IndexIDMap2(
+        faiss.IndexFlatIP(encoder.get_embedding_dimension())
     )
-    return np.ascontiguousarray(vectors, dtype=np.float32)
+    #needs a progress bar so marker knows its not broken just might take a while
+    for passages in tqdm(
+        batched(corpus, batch_size),
+        total=ceil(len(corpus) / batch_size),
+        desc="Building dense index"
+    ):
+        context = [passage["title"] + " " + " ".join(passage["sentences"]) for passage in passages]
+        passage_ids = np.array(
+            [passage["id"] for passage in passages],
+            dtype=np.int64
+        )
+        embeddings = encoder.encode(context, batch_size=batch_size, normalize_embeddings=True, convert_to_numpy=True)
+        index.add_with_ids(embeddings, passage_ids)
 
-
-def build_dense(corpus, directory, device="auto", batch_size=64, encoder=None):
-    """Encode all passages in ID order and publish an exact-search index."""
-    if directory.exists():
-        return DenseRetriever(corpus, directory, encoder=encoder, device=device).manifest
-    model = encoder if encoder is not None else load_encoder(device)
-    index = faiss.IndexFlatIP(model.get_embedding_dimension())
-    for passages in batched(corpus, batch_size):
-        texts = [f"{passage['title']} {passage['text']}" for passage in passages]
-        index.add(encode(model, texts, batch_size=batch_size))
-        if index.ntotal % (batch_size * 100) == 0:
-            print(f"Encoded {index.ntotal:,} / {len(corpus):,} passages.", flush=True)
-    if index.ntotal != len(corpus):
-        raise ValueError("Dense index does not cover the corpus")
-
-    manifest = {
-        "backend": "dense", "corpus_hash": corpus.manifest["corpus_hash"],
-        "passages": index.ntotal, "encoder": MODEL, "encoder_revision": MODEL_REVISION,
-        "dimensions": index.d, "faiss_version": faiss.__version__,
-    }
-    with TemporaryDirectory(dir=directory.parent, prefix="dense-") as scratch:
-        ready = Path(scratch) / "ready"
-        ready.mkdir()
-        faiss.write_index(index, str(ready / "vectors.faiss"))
-        write_json(ready / "manifest.json", manifest)
-        ready.rename(directory)
-    return manifest
+    faiss.write_index(index, str(path))
 
 
 class DenseRetriever:
-    """Search a persisted Flat index and map ranked row positions to text."""
-
-    def __init__(self, corpus, directory, device="auto", encoder=None):
+    def __init__(self, corpus, path):
+        if not path.exists():
+            build_dense_index(corpus, path)
         self.corpus = corpus
-        self.manifest = read_json(directory / "manifest.json")
-        corpus.check_manifest(self.manifest)
-        if self.manifest["encoder_revision"] != MODEL_REVISION:
-            raise ValueError("The dense index uses a different encoder revision")
-        self.index = faiss.read_index(str(directory / "vectors.faiss"))
-        if self.index.ntotal != len(corpus) or self.index.d != self.manifest["dimensions"]:
-            raise ValueError("Dense index size disagrees with its manifest or corpus")
-        self._encoder = encoder
-        self.device = device
+        self.index = faiss.read_index(str(path))
+        self.encoder = get_encoder()
 
-    @property
-    def encoder(self):
-        if self._encoder is None:
-            self._encoder = load_encoder(self.device)
-        return self._encoder
+    @lru_cache(maxsize=8192)
+    def query_vector(self, query):
+        return self.encoder.encode([query], normalize_embeddings=True, convert_to_numpy=True)[0]
 
-    def search(self, question, top_k=10):
-        """Return passages in decreasing inner product with the query."""
-        if top_k < 1 or not question.strip():
-            return []
-        vector = encode(self.encoder, [question])
-        scores, ids = self.index.search(vector, min(top_k, len(self.corpus)))
-        return [
-            {**self.corpus.get(int(passage_id)), "score": float(score)}
-            for passage_id, score in zip(ids[0], scores[0], strict=True)
-        ]
+    def search(self, question, top_k):
+        results = []
+        query_vector = self.query_vector(question).reshape(1, -1)
+        scores, ids = self.index.search(query_vector, top_k)
+        for passage_id, score in zip(ids[0], scores[0]): #faiss allows multiple queries simulateanosuly but we only do 1 so ids[0] and scpres[0]
+            if passage_id < 0:
+                break
+            passage = self.corpus.get(int(passage_id))
+            passage["score"] = float(score)
+            results.append(passage)
+
+        return results

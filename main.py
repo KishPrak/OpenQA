@@ -1,117 +1,91 @@
-"""Essential functionality: run each OpenQA retrieval stage from one CLI.
-
-Optional optimisations: none. Each command opens only the components it uses.
-"""
-
 import argparse
 import json
-import sys
 from pathlib import Path
 
-from retrievers.corpus import Corpus, build_corpus
+from huggingface_hub import snapshot_download
+
+from evaluate import SETTINGS_PATH, run_experiment
+from retrievers.bm25 import BM25Retriever
+from retrievers.corpus import Corpus, HOTPOT_DATA_PATH, build_corpus, download_data
+from retrievers.dense import DenseRetriever
+from retrievers.oracle import GOLD_PASSAGES_PATH, build_gold_ids
+from retrievers.policy import AdaptiveRetriever, MODELS_PATH, load_policies
+
+CORPUS_PATH = Path("data/passages.sqlite")
+BM25_PATH = Path("data/bm25")
+DENSE_PATH = Path("data/dense")
+HUB_REPO = "KishPrak/openqa-aiso-retrieval"
+HUB_REVISION = "e38db4bc6cd5ec967394b5be3655e35ebb650474"
 
 
-def positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
+def load_retrievers():
+    corpus = Corpus(CORPUS_PATH)
+    return corpus, BM25Retriever(corpus, BM25_PATH), DenseRetriever(corpus, DENSE_PATH)
 
 
-def arguments(argv=None):
-    """Parse explicit stage arguments without a separate configuration layer."""
-    parser = argparse.ArgumentParser(description="Build and run OpenQA retrievers.")
-    parser.add_argument("--run-dir", type=Path, default=Path("runs/retrieval"))
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    corpus = commands.add_parser("corpus", help="build the pinned HotpotQA corpus and Train split")
-    corpus.add_argument("--data-dir", type=Path, help="read verified local copies of the pinned shards")
-    passage = commands.add_parser("passage", help="inspect a passage by ID")
-    passage.add_argument("--id", type=int, required=True)
-    index = commands.add_parser("index", help="build or verify one standalone index")
-    index.add_argument("--backend", choices=("bm25", "dense"), required=True)
-    index.add_argument("--batch-size", type=positive_int, default=64)
-
-    examples = commands.add_parser("examples", help="write Train question states and oracle labels")
-    examples.add_argument("--limit", type=positive_int, default=500)
-    examples.add_argument("--data-dir", type=Path)
-    examples.add_argument("--rounds", type=int, choices=(1, 2), default=2)
-    examples.add_argument("--passages-per-round", type=positive_int, default=5)
-    examples.add_argument("--query-strategy", choices=("question", "title"), default="question")
-    train = commands.add_parser("train", help="fit and save a selector using labeled examples")
-
-    search = commands.add_parser("search", help="search one backend and print ranked passages")
-    search.add_argument("--backend", choices=("bm25", "dense", "adaptive"), required=True)
-    search.add_argument("--query", required=True)
-    search.add_argument("--top-k", type=positive_int, default=10)
-    search.add_argument("--trace", action="store_true", help="show adaptive backend choices")
-
-    for command in (index, examples, search, train):
-        command.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    args = parser.parse_args(argv)
-    if args.command == "search" and args.trace and args.backend != "adaptive":
-        parser.error("--trace is available for the adaptive backend")
-    return args
+def prepare_experiment():
+    CORPUS_PATH.parent.mkdir(exist_ok=True)
+    if len(list(HOTPOT_DATA_PATH.glob("train-*.parquet"))) != 2:
+        download_data()
+    if not CORPUS_PATH.exists():
+        build_corpus(CORPUS_PATH)
+    if not GOLD_PASSAGES_PATH.exists():
+        build_gold_ids()
+    return load_retrievers()
 
 
-def standalone(name, corpus, run_dir, device):
-    """Open one standalone index without loading the other backend."""
-    if name == "bm25":
-        from retrievers.bm25 import BM25Retriever
+def download_release():
+    files = [
+        CORPUS_PATH, DENSE_PATH, BM25_PATH / "meta.json", SETTINGS_PATH,
+        MODELS_PATH / "stopping.joblib", MODELS_PATH / "retrieval.joblib"
+    ]
+    if all(path.is_file() for path in files):
+        return
 
-        return BM25Retriever(corpus, run_dir / "bm25")
-    from retrievers.dense import DenseRetriever
-
-    return DenseRetriever(corpus, run_dir / "dense", device=device)
-
-
-def run(args):
-    """Execute a standalone stage and return its small report or search hits."""
-    root = args.run_dir
-    if args.command == "corpus":
-        return build_corpus(root, args.data_dir)
-
-    with Corpus(root / "corpus") as corpus:
-        if args.command == "passage":
-            return corpus.get(args.id)
-        if args.command == "index":
-            if args.backend == "bm25":
-                from retrievers.bm25 import build_bm25
-
-                return build_bm25(corpus, root / "bm25")
-            from retrievers.dense import build_dense
-
-            return build_dense(corpus, root / "dense", device=args.device, batch_size=args.batch_size)
-        if args.command == "search" and args.backend != "adaptive":
-            retriever = standalone(args.backend, corpus, root, args.device)
-            return retriever.search(args.query, args.top_k)
-
-        backends = {name: standalone(name, corpus, root, args.device) for name in ("bm25", "dense")}
-        if args.command == "examples":
-            from retrievers.oracle import generate_examples
-
-            settings = {key: getattr(args, key) for key in ("rounds", "passages_per_round", "query_strategy")}
-            return generate_examples(root, corpus, backends, args.limit, settings, args.data_dir)
-        if args.command == "train":
-            from retrievers.policy import train_policy
-
-            return train_policy(root, backends)
-
-        from retrievers.policy import AdaptiveRetriever
-
-        retriever = AdaptiveRetriever.load(backends, root / "policy.joblib")
-        trace = [] if args.trace else None
-        hits = retriever.search(args.query, args.top_k, trace=trace)
-        return {"hits": hits, "trace": trace} if args.trace else hits
+    snapshot_download(
+        repo_id=HUB_REPO, repo_type="dataset", revision=HUB_REVISION, local_dir=".", token=False,
+        allow_patterns=[path.as_posix() for path in files] + ["data/bm25/*"]
+    )
 
 
-def main(argv=None):
+def run_question(question):
+    download_release()
+    with open(SETTINGS_PATH, encoding="utf-8") as f:
+        settings = json.load(f)
+    corpus, bm25, dense = load_retrievers()
     try:
-        print(json.dumps(run(arguments(argv)), indent=2, ensure_ascii=False))
-    except (FileNotFoundError, ValueError) as error:
-        raise SystemExit(str(error)) from error
+        adaptive = AdaptiveRetriever(corpus, bm25, dense, *load_policies())
+        result = adaptive.search(
+            question, top_k=settings["top_k"], max_hops=settings["max_hops"], threshold=settings["threshold"]
+        )
+        print(json.dumps(result, indent=2))
+    finally:
+        corpus.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="Retrieve passages for a question")
+    run.add_argument("question")
+    experiment = commands.add_parser("experiment", help="Train the policies and compare retrieval and stopping")
+    experiment.add_argument("--train-sizes", type=int, nargs="+", default=[100, 1000])
+    experiment.add_argument("--tuning-size", type=int, default=200)
+    experiment.add_argument("--report-size", type=int, default=500)
+    args = parser.parse_args()
+
+    if args.command == "run":
+        run_question(args.question)
+        return
+
+    if min(*args.train_sizes, args.tuning_size, args.report_size) < 1:
+        parser.error("Question counts must be positive.")
+    corpus, bm25, dense = prepare_experiment()
+    try:
+        run_experiment(corpus, bm25, dense, sorted(set(args.train_sizes)), args.tuning_size, args.report_size)
+    finally:
+        corpus.close()
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
     main()

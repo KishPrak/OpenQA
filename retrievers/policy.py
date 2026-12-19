@@ -1,118 +1,145 @@
-"""Essential functionality: fit the selector and run adaptive retrieval.
-
-Optional optimisations: reuse vectors already in the dense index. For example,
-an observed paragraph with ID 123 already has a MiniLM vector in row 123.
-During training, encode each distinct question or query once for the pilot.
-"""
-
-import json
-from collections import Counter
 from pathlib import Path
-from tempfile import TemporaryDirectory
-
-import joblib
+import json
 import numpy as np
-import sklearn
+from tqdm import tqdm
+import joblib
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import log_loss
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 
-from retrievers.base import retrieval_query, search_new
-from retrievers.corpus import write_json
-from retrievers.dense import encode
+from retrievers.oracle import TRAINING_DATA_PATH, build_query, retrieve_new_ids
 
-
-def state_features(dense, question_vector, query_vector, observed):
-    """Combine question, query, and mean observed-passage vectors with a count."""
-    evidence = np.zeros_like(question_vector)
-    if observed:
-        ids = np.asarray(observed, dtype=np.int64)
-        evidence = dense.index.reconstruct_batch(ids).mean(axis=0)
-    count = np.array([len(observed)], dtype=np.float32)
-    return np.concatenate((question_vector, query_vector, evidence, count))
+MODELS_PATH = Path("models")
 
 
-def train_policy(run_dir, backends):
-    """Fit a logistic selector on unique winners and save it with its settings."""
-    with (run_dir / "examples.jsonl").open(encoding="utf-8") as source:
-        meta = json.loads(next(source))
-        examples = [json.loads(line) for line in source if line.strip()]
+def load_training_data():
+    with open(TRAINING_DATA_PATH, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
 
-    dense = backends["dense"]
-    manifests = {name: backend.manifest for name, backend in backends.items()}
-    dense.corpus.check_manifest(meta)
-    if meta["backends"] != manifests:
-        raise ValueError("The training examples came from different retrieval indexes")
-    winners = [row for row in examples if row["status"] == "winner"]
-    labels = [row["label"] for row in winners]
-    counts = Counter(labels)
-    if set(counts) != {"bm25", "dense"}:
-        raise ValueError(f"Both backends need winning examples. Observed {dict(counts)}. Generate a larger pilot.")
 
-    texts = list(dict.fromkeys(row[key] for row in winners for key in ("question", "query")))
-    embeddings = dict(zip(texts, encode(dense.encoder, texts), strict=True))
-    features = np.stack([
-        state_features(dense, embeddings[row["question"]], embeddings[row["query"]], row["observed"])
-        for row in winners
+def state_features(question, query, observed_ids, dense):
+    question_vec = dense.query_vector(question)
+    query_vec = dense.query_vector(query)
+    if observed_ids:
+        #reuse the same passage vectors stored in the index
+        ids = np.asarray(observed_ids, dtype=np.int64)
+        evidence_vec = dense.index.reconstruct_batch(ids).mean(axis=0)
+    else:
+        evidence_vec = np.zeros_like(question_vec)
+
+    return np.concatenate([question_vec, query_vec, evidence_vec, np.array([len(observed_ids)], dtype=np.float32)])
+
+
+def train_classifier(X, y):
+    model = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(max_iter=1000)
+    )
+    model.fit(X, y)
+    return model
+
+
+def train_policies(dense, train_sizes):
+    examples = load_training_data()
+    X = np.stack([
+        state_features(example["question"], example["query"], example["observed_ids"], dense)
+        for example in tqdm(examples, desc="Generating features")
     ])
-    classifier = LogisticRegression(max_iter=500)
-    classifier.fit(features, labels)
-    training = {
-        **meta,
-        "examples": len(examples),
-        "states_by_status": dict(Counter(row["status"] for row in examples)),
-        "action_counts": dict(counts),
-        "training_loss": float(log_loss(labels, classifier.predict_proba(features), labels=classifier.classes_)),
-        "classifier": "sklearn.linear_model.LogisticRegression",
-        "classifier_settings": classifier.get_params(),
-        "sklearn_version": sklearn.__version__,
-    }
-    with TemporaryDirectory(dir=run_dir, prefix="policy-") as scratch:
-        path = Path(scratch) / "policy.joblib"
-        joblib.dump({"classifier": classifier, "training": training}, path)
-        path.replace(run_dir / "policy.joblib")
-    write_json(run_dir / "training.json", training)
-    return training
+    retrieval_labels = np.array([example["label"] or "" for example in examples])
+    stopping_labels = np.array([int(example["answerable"]) for example in examples])
+
+    #smaller runs use the first questions from the same training set
+    questions = dict.fromkeys(example["question"] for example in examples)
+    positions = {question: i for i, question in enumerate(questions)}
+    question_positions = np.array([positions[example["question"]] for example in examples])
+    models = {}
+    for size in train_sizes:
+        print(f"Training policies on {size} questions", flush=True)
+        train = question_positions < size
+        retrieval_train = train & (retrieval_labels != "")
+        stopping_model = train_classifier(X[train], stopping_labels[train])
+        retrieval_model = train_classifier(X[retrieval_train], retrieval_labels[retrieval_train])
+        models[size] = stopping_model, retrieval_model
+    return models
+
+
+def save_policies(stopping_model, retrieval_model):
+    MODELS_PATH.mkdir(exist_ok=True)
+    joblib.dump(stopping_model, MODELS_PATH / "stopping.joblib")
+    joblib.dump(retrieval_model, MODELS_PATH / "retrieval.joblib")
+
+
+def load_policies():
+    return (
+        joblib.load(MODELS_PATH / "stopping.joblib"),
+        joblib.load(MODELS_PATH / "retrieval.joblib")
+    )
+
+
+def predict_action(features, stopping_model, retrieval_model, threshold=0.5):
+    X = features.reshape(1, -1)
+    answer_prob = stopping_model.predict_proba(X)[0, 1]
+    if threshold is not None and answer_prob >= threshold:
+        return "answer", answer_prob
+    return retrieval_model.predict(X)[0], answer_prob
 
 
 class AdaptiveRetriever:
-    """Choose one search backend per round using only retrieved evidence."""
+    def __init__(self, corpus, bm25, dense, stopping_model, retrieval_model):
+        self.corpus = corpus
+        self.bm25 = bm25
+        self.dense = dense
+        self.stopping_model = stopping_model
+        self.retrieval_model = retrieval_model
 
-    def __init__(self, backends, classifier, settings):
-        self.backends = backends
-        self.dense = backends["dense"]
-        self.classifier = classifier
-        self.settings = settings
+    def search(self, question, top_k=5, max_hops=3, threshold=0.5, method=None, query_builder=build_query):
+        observed_ids = set()
+        retrieved_ids = []
+        trace = []
+        noHops = 0
 
-    @classmethod
-    def load(cls, backends, path):
-        """Load a local checkpoint and verify that its indexes are in use."""
-        saved = joblib.load(path)
-        manifests = {name: backend.manifest for name, backend in backends.items()}
-        if saved["training"]["backends"] != manifests:
-            raise ValueError("The checkpoint was trained against different retrieval indexes")
-        return cls(backends, saved["classifier"], saved["training"]["settings"])
+        for hop in range(max_hops + 1):
+            observed_passages = [self.corpus.get(id) for id in sorted(observed_ids)]
+            query = query_builder(question, observed_passages)
+            if method is None:
+                features = state_features(question, query, sorted(observed_ids), self.dense)
+                action, answer_prob = predict_action(features, self.stopping_model, self.retrieval_model, threshold)
+                answer_prob = float(answer_prob)
+            else:
+                action, answer_prob = method, None
 
-    def search(self, question, top_k=10, *, trace=None):
-        """Collect new passages in discovery order and optionally trace each choice."""
-        if top_k < 1 or not question.strip():
-            return []
-        evidence = []
-        vectors = {question: encode(self.dense.encoder, [question])[0]}
-        for round_number in range(1, self.settings["rounds"] + 1):
-            query = retrieval_query(question, evidence, self.settings["query_strategy"])
-            if query not in vectors:
-                vectors[query] = encode(self.dense.encoder, [query])[0]
-            observed = [hit["id"] for hit in evidence]
-            features = state_features(self.dense, vectors[question], vectors[query], observed)
-            values = self.classifier.predict_proba(features[None, :])[0]
-            probabilities = dict(zip(self.classifier.classes_, map(float, values), strict=True))
-            backend = max(("bm25", "dense"), key=probabilities.__getitem__)
-            hits = search_new(self.backends[backend], query, self.settings["passages_per_round"], observed)
-            evidence.extend(hits)
-            if trace is not None:
-                trace.append({
-                    "round": round_number, "query": query, "backend": backend,
-                    "probabilities": probabilities, "observed": observed,
-                    "returned": [hit["id"] for hit in hits],
-                })
-        return evidence[:top_k]
+            step = {
+                "hop": hop,
+                "query": query,
+                "observed_ids": sorted(observed_ids),
+                "answer_prob": answer_prob,
+                "action": action,
+                "returned_ids": [],
+                "searched": False
+            }
+            trace.append(step)
+
+            if action == "answer":
+                stop_reason = "answer"
+                break
+            if hop == max_hops:
+                stop_reason = "max_hops"
+                break
+
+            retriever = self.bm25 if action == "bm25" else self.dense
+            new_ids = retrieve_new_ids(retriever, query, observed_ids, top_k)
+            noHops += 1
+            step["searched"] = True
+            step["returned_ids"] = new_ids
+            if not new_ids:
+                stop_reason = "no_new_passages"
+                break
+            observed_ids.update(new_ids)
+            retrieved_ids.extend(new_ids)
+
+        return {
+            "passages": [self.corpus.get(id) for id in retrieved_ids],
+            "trace": trace,
+            "stop_reason": stop_reason,
+            "noHops": noHops
+        }

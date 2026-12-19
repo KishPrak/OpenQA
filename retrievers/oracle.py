@@ -1,107 +1,130 @@
-"""Essential functionality: label reachable states using missing-evidence recall.
-
-Optional optimisations: reuse the initial rankings as the follow-up states.
-For example, the BM25 ranking saved for round one is already the evidence
-available after choosing BM25. There is no second execution of that action.
-"""
-
 import json
-import random
+from retrievers.corpus import parquet_to_rows, Corpus
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tqdm import tqdm
+from itertools import islice
 
-from retrievers.base import retrieval_query, search_new
-from retrievers.corpus import TRAIN_SHARDS, dataset_rows, normalize, read_json
+GOLD_PASSAGES_PATH = Path("data/gold_passages.json")
+TRAINING_DATA_PATH = Path("data/training_examples.jsonl")
+CORPUS_PATH = "data/passages.sqlite"
 
+#query : passage_ids
+def build_gold_ids():
+    corpus = Corpus(CORPUS_PATH)
+    gold_passages = {}
+    for row in parquet_to_rows(columns_wanted=["question", "supporting_facts", "context"]):
+        gold_passage_ids = []
+        for passage_title in set(row["supporting_facts"]["title"]):
+            passage_pos = row["context"]["title"].index(passage_title)
+            passage = row["context"]["sentences"][passage_pos]
+            passage_id = corpus.id_for(passage_title,passage)
+            gold_passage_ids.append(passage_id)
 
-def gold_ids(corpus, row):
-    """Resolve each annotated title to its exact paragraph in this row."""
-    titles = {normalize(title) for title in row["supporting_facts"]["title"]}
-    matches = {title: set() for title in titles}
-    context = row["context"]
-    for title, sentences in zip(context["title"], context["sentences"], strict=True):
-        title = normalize(title)
-        if title in matches:
-            matches[title].add(corpus.id_for(title, sentences))
-    if not matches or any(len(ids) != 1 for ids in matches.values()):
-        raise ValueError(f"Gold paragraph missing or ambiguous for question {row['id']}")
-    return {next(iter(ids)) for ids in matches.values()}
+        gold_passages[row["question"]] = gold_passage_ids
+    with open(GOLD_PASSAGES_PATH, "w") as f:
+        json.dump(gold_passages, f)
 
+#returns a dictionary question:[gold_ids]
+def load_gold_passages():
+    with open(GOLD_PASSAGES_PATH, "r") as f:
+        return json.load(f)
 
-def label_state(backends, query, observed, gold, passages_per_round):
-    """Return the rankings and recall-based decision for one observed state."""
-    missing = gold.difference(observed)
-    decision = {"missing": sorted(missing), "rankings": {}, "hits": {}, "label": None, "status": "complete"}
-    results = {}
-    if not missing:
-        return decision, results
+def build_query(question, observed_passages):
+    titles = [p["title"] for p in observed_passages]
+    return question + " " + " ".join(titles)
 
-    for name, retriever in backends.items():
-        results[name] = search_new(retriever, query, passages_per_round, observed)
-        ids = [hit["id"] for hit in results[name]]
-        decision["rankings"][name] = ids
-        decision["hits"][name] = len(missing.intersection(ids))
+def retrieve_new_ids(retriever, query, observed_ids, top_k):
+    results = retriever.search(query,top_k=top_k + len(observed_ids))
+    new_ids = [p["id"] for p in results if p["id"] not in observed_ids]
+    return new_ids[:top_k]
 
-    best = max(decision["hits"].values())
-    winners = [name for name, count in decision["hits"].items() if count == best]
-    if best == 0:
-        decision["status"] = "zero_gain"
-    elif len(winners) > 1:
-        decision["status"] = "tie"
-    else:
-        decision.update(status="winner", label=winners[0])
-    return decision, results
+def should_stop(observed_ids, gold_ids, noHops, max_hops=3):
+    missing_ids = set(gold_ids) - set(observed_ids)
 
+    return not missing_ids or noHops >= max_hops
 
-def question_examples(backends, row, gold, settings):
-    """Yield the empty state and distinct follow-up states after either action."""
-    question = row["question"]
-    evidence_batches = [[]]
-    for round_number in range(1, settings["rounds"] + 1):
-        next_batches = {}
-        for evidence in evidence_batches:
-            observed = [hit["id"] for hit in evidence]
-            query = retrieval_query(question, evidence, settings["query_strategy"])
-            decision, results = label_state(backends, query, observed, gold, settings["passages_per_round"])
-            yield {
-                "question_id": row["id"], "question": question, "query": query,
-                "round": round_number, "observed": observed, **decision,
-            }
-            for ranking in results.values():
-                accumulated = evidence + ranking
-                next_batches[tuple(hit["id"] for hit in accumulated)] = accumulated
-        evidence_batches = list(next_batches.values())
+#the encoder input space is small so what I'm passing in is question + fetched queries titles
+def label_state(question, observed_ids, gold_ids, corpus, bm25, dense, top_k=5, terminal=False):
+    observed_passages = [corpus.get(id) for id in sorted(observed_ids)]
+    query = build_query(question, observed_passages)
+    missing_ids = set(gold_ids) - observed_ids
 
-
-def generate_examples(run_dir, corpus, backends, limit, settings, data_dir=None):
-    """Write a seeded Train-only pilot as one inspectable, self-contained JSONL file."""
-    split = read_json(run_dir / "corpus" / "split.json")
-    ids = split["train"]
-    chosen = set(random.Random(split["seed"]).sample(ids, min(limit, len(ids))))
-    header = {
-        "settings": settings, "corpus_hash": corpus.manifest["corpus_hash"],
-        "backends": {name: retriever.manifest for name, retriever in backends.items()},
-        "questions": len(chosen), "seed": split["seed"],
+    state = {
+        "question": question,
+        "query": query,
+        "observed_ids": sorted(observed_ids),
+        "gold_ids": sorted(gold_ids),
+        "answerable": not missing_ids,
+        "label": None
     }
-    columns = ["id", "question", "context", "supporting_facts"]
-    found = set()
-    examples = 0
-    with TemporaryDirectory(dir=run_dir, prefix="examples-") as scratch:
-        path = Path(scratch) / "examples.jsonl"
-        with path.open("w", encoding="utf-8") as output:
-            output.write(json.dumps(header, ensure_ascii=False) + "\n")
-            for row in dataset_rows(TRAIN_SHARDS, columns, data_dir):
-                if row["id"] not in chosen:
-                    continue
-                found.add(row["id"])
-                for example in question_examples(backends, row, gold_ids(corpus, row), settings):
-                    output.write(json.dumps(example, ensure_ascii=False) + "\n")
-                    examples += 1
-                if len(found) % 100 == 0:
-                    print(f"Labeled states for {len(found):,} / {len(chosen):,} Train questions.", flush=True)
-                if found == chosen:
-                    break
-        if found != chosen:
-            raise ValueError("Some selected Train IDs are absent from the dataset")
-        path.replace(run_dir / "examples.jsonl")
-    return {"questions": len(found), "examples": examples}
+
+    if terminal:
+        return state
+
+    bm25_ids = retrieve_new_ids(bm25, query, observed_ids, top_k)
+    dense_ids = retrieve_new_ids(dense, query, observed_ids, top_k)
+
+    missing_ids = set(gold_ids) - observed_ids
+    answerable = False
+    if not missing_ids:
+        answerable = True
+
+    bm25_reward = len(set(bm25_ids) & missing_ids)
+    dense_reward = len(set(dense_ids) & missing_ids)
+
+    if bm25_reward > dense_reward:
+        label = "bm25"
+    elif dense_reward > bm25_reward:
+        label = "dense"
+    else:
+        label = None
+
+    return {
+        "question": question,
+        "query": query,
+        "observed_ids": sorted(observed_ids),
+        "gold_ids": sorted(gold_ids),
+        "bm25_ids": bm25_ids,
+        "dense_ids": dense_ids,
+        "bm25_reward": bm25_reward,
+        "dense_reward": dense_reward,
+        "label": label,
+        "answerable":answerable
+    }
+
+
+def gen_training_data(question, observed_ids, gold_ids, corpus, bm25, dense, noHops=0):
+    terminal = should_stop(observed_ids, gold_ids, noHops)
+    state = label_state(question, observed_ids, gold_ids,corpus, bm25, dense, terminal=terminal)
+    state["noHops"] = noHops
+    state["terminal"] = terminal
+    if terminal:
+        return [state]
+    examples = [state]
+    for method in ["bm25", "dense"]:
+        new_ids = set(state[f"{method}_ids"]) - observed_ids
+        if not new_ids:
+            continue
+        next_observed = observed_ids | new_ids
+        examples.extend(
+            gen_training_data(question, next_observed, gold_ids, corpus, bm25, dense, noHops + 1)
+        )
+    return examples
+
+
+def build_training_dataset(corpus, bm25, dense, limit=100, questions=None):
+    gold_passages = load_gold_passages()
+    if questions is None:
+        questions = list(islice(gold_passages, limit))
+    with open(TRAINING_DATA_PATH, "w", encoding="utf-8") as f:
+        for question in tqdm(questions, desc="Labelling retrieval states"):
+            examples = gen_training_data(
+                question,
+                set(),
+                set(gold_passages[question]),
+                corpus,
+                bm25,
+                dense
+            )
+            for example in examples:
+                f.write(json.dumps(example) + "\n")
