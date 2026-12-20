@@ -10,7 +10,7 @@
    .\venv\Scripts\Activate.ps1
    ```
 
-3. Install [PyTorch](https://pytorch.org/get-started/locally/) using the command for your CUDA-capable GPU. If you choose a different PyTorch version, update the `torch` line in `requirements.txt` to match.
+3. If you choose a different PyTorch version, update the `torch` line in `requirements.txt` to match. If you don't have a GPU that's also fine but it might run a bit slower for you
 4. Install the other packages.
 
    ```powershell
