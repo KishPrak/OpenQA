@@ -33,7 +33,7 @@
 4. Click the **folder icon (Files)** in the left sidebar and upload **`OpenQA_gap.zip`** to `/content/OpenQA_gap.zip`.
 5. In **Cell 1 (`## 1. Settings`)**:
    - Keep `CODE_SOURCE = "zip"` and `CODE_ZIP = "/content/OpenQA_gap.zip"`.
-   - Start with `LIMIT = 5` or `LIMIT = 20` for a quick test, then set `LIMIT = None` (or `500`) for the full run.
+   - Start with `LIMIT = 5` or `LIMIT = 20` for a quick test, then set `LIMIT = 500` for the full run.
 6. Run the cells in order:
    - **Cell 2** extracts `OpenQA_gap.zip` into `/content/OpenQA`. *(Do **not** re-run Cell 2 after starting experiments—it deletes `/content/OpenQA`, including `data/llm_cache/`.)*
    - **Cell 3** installs packages (skipping `torch` to keep Colab's PyTorch).
