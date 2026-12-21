@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
@@ -73,6 +74,52 @@ def run_question(question, use_links=False):
         corpus.close()
 
 
+def run_gap_command(args, parser):
+    """Download what the experiment needs, build the LLM client, and run the settings."""
+    from gap_experiment import DEFAULT_SETTINGS, LLM_CACHE_DIR, run_gap_experiment
+    from retrievers.gap import CachedLLM, openai_generate
+    from retrievers.gap_search import check_modes, needs_llm
+
+    # Parse "query:select" pairs and reject impossible ones before any download.
+    settings = DEFAULT_SETTINGS
+    if args.settings:
+        settings = []
+        for item in args.settings:
+            query_mode, _, select_mode = item.partition(":")
+            try:
+                check_modes(query_mode, select_mode or "policy", llm=object())
+            except ValueError as error:
+                parser.error(str(error))
+            settings.append((query_mode, select_mode or "policy"))
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive.")
+
+    # Only build an LLM client if some setting calls one. The cache file is
+    # per model and shared by all settings, so repeated prompts are free.
+    llm = None
+    if any(needs_llm(query_mode, select_mode) for query_mode, select_mode in settings):
+        api_key = os.environ.get(args.api_key_env)
+        if not api_key:
+            parser.error(f"Set the {args.api_key_env} environment variable to your API key.")
+        generate = openai_generate(args.model, base_url=args.base_url, api_key=api_key,
+                                   json_mode=not args.no_json_mode, reasoning_effort=args.reasoning_effort)
+        cache = LLM_CACHE_DIR / f"{args.model.replace('/', '_')}.jsonl"
+        llm = CachedLLM(generate, args.model, cache_path=cache, max_calls=args.max_llm_calls)
+
+    download_release(links=args.links, experiment=True)
+    corpus, bm25, dense = load_retrievers()
+    try:
+        links = HyperlinkRetriever(dense) if args.links else None
+        suffix = "_links" if args.links else ""
+        run_gap_experiment(
+            corpus, bm25, dense, links=links, llm=llm, settings_to_run=settings, limit=args.limit,
+            results_path=Path(f"data/gap_results{suffix}.jsonl"),
+            summary_path=Path(f"data/gap_summary{suffix}.json"),
+        )
+    finally:
+        corpus.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -81,6 +128,20 @@ def main():
     run.add_argument("--links", action="store_true", help="Use the policy with hyperlinks")
     ablation = commands.add_parser("ablate-links", help="Repeat the hyperlink ablation on the saved questions")
     ablation.add_argument("--rebuild-links", action="store_true", help="Build links from the source Wikipedia abstracts")
+    # gap-experiment: missing-information query experiments with the trained
+    # policies loaded unchanged (nothing is retrained).
+    gap = commands.add_parser("gap-experiment", help="Compare missing-information query settings on the report questions")
+    gap.add_argument("--links", action="store_true", help="Use the policy with hyperlinks")
+    gap.add_argument("--settings", nargs="+", metavar="QUERY:SELECT",
+                     help="Settings to run, e.g. question:policy gap:policy (default: all six)")
+    gap.add_argument("--limit", type=int, help="Only use the first N report questions (to test costs)")
+    gap.add_argument("--model", default="gpt-4o-mini", help="Chat model for an OpenAI-compatible API")
+    gap.add_argument("--base-url", help="OpenAI-compatible endpoint; omit for OpenAI itself")
+    gap.add_argument("--max-llm-calls", type=int, help="Stop calling the API after this many calls")
+    gap.add_argument("--no-json-mode", action="store_true", help="For providers without response_format")
+    gap.add_argument("--reasoning-effort", help="Limit thinking on reasoning models, e.g. minimal or low")
+    gap.add_argument("--api-key-env", default="OPENAI_API_KEY",
+                     help="Environment variable that holds the API key, e.g. GEMINI_API_KEY")
     experiment = commands.add_parser("experiment", help="Train the policies and compare retrieval and stopping")
     experiment.add_argument("--train-sizes", type=int, nargs="+", default=[100, 1000])
     experiment.add_argument("--tuning-size", type=int, default=200)
@@ -100,6 +161,10 @@ def main():
             run_link_ablation(corpus, bm25, dense, HyperlinkRetriever(dense))
         finally:
             corpus.close()
+        return
+
+    if args.command == "gap-experiment":
+        run_gap_command(args, parser)
         return
 
     if min(*args.train_sizes, args.tuning_size, args.report_size) < 1:
