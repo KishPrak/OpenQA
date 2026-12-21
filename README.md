@@ -56,7 +56,7 @@
 #### How to run in Google Colab
 1. Open [Google Colab](https://colab.research.google.com/) and upload `OpenQA_answer_em_f1.ipynb`.
 2. Click the **key icon (Secrets)** in the left sidebar, add **`GEMINI_API_KEY`**, and toggle **Notebook access ON**.
-3. Upload your saved results zip (containing `gap_results.jsonl`, e.g. `openqa_gap_results.zip`) to `/content/` and make sure the filename in the notebook's `zipfile.ZipFile(...)` line matches it.
+3. Upload your saved results zip (containing `gap_results.jsonl`, e.g. `openqa_gap_results.zip`) to `/content/` and make sure the filename in the notebook's `zipfile.ZipFile(...)` line matches it. Your saved results must come from this `OpenQA_gap_experiments.ipynb` file, after you run your queries. 
 4. Run the setup cell (installs `datasets`, `openai`, and `huggingface_hub`, and downloads `data/passages.sqlite` from Hugging Face).
 5. Run the scoring cell. It caches reader replies in `/content/em_eval/answer_cache.jsonl`, prints the Answer EM and F1 table, and exports official prediction files (`pred_*.json` with `{"answer": ..., "sp": ...}`).
 
