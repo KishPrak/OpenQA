@@ -48,3 +48,32 @@
 - **Hallucination safeguards:** Prompts restrict the model to the question and retrieved passages only (`temperature=0`, JSON output). Queries naming entities/numbers absent from the context are rejected (`grounding_rejections`), repeated queries are filtered out, and rejected/failed hops fall back to the original query.
 
 ---
+
+### Official HotpotQA Answer EM & F1 (`OpenQA_answer_em_f1.ipynb`)
+
+`OpenQA_answer_em_f1.ipynb` generates short answers from the exact passages saved in `gap_results.jsonl` (`observedPassages`)—without re-running retrieval—and scores them against the official HotpotQA gold answers using the `hotpot_evaluate_v1.py` normalisation, Exact Match (EM), and F1 functions.
+
+#### How to run in Google Colab
+1. Open [Google Colab](https://colab.research.google.com/) and upload `OpenQA_answer_em_f1.ipynb`.
+2. Click the **key icon (Secrets)** in the left sidebar, add **`GEMINI_API_KEY`**, and toggle **Notebook access ON**.
+3. Upload your saved results zip (containing `gap_results.jsonl`, e.g. `openqa_gap_results.zip`) to `/content/` and make sure the filename in the notebook's `zipfile.ZipFile(...)` line matches it.
+4. Run the setup cell (installs `datasets`, `openai`, and `huggingface_hub`, and downloads `data/passages.sqlite` from Hugging Face).
+5. Run the scoring cell. It caches reader replies in `/content/em_eval/answer_cache.jsonl`, prints the Answer EM and F1 table, and exports official prediction files (`pred_*.json` with `{"answer": ..., "sp": ...}`).
+
+#### Official Answer EM & F1 results (`n = 500`, `gemini-3.5-flash-lite`, `temperature=0`, `reasoning_effort="minimal"`)
+
+| Experiment | Variant | Answer EM | Answer F1 |
+| --- | --- | ---: | ---: |
+| 1: `question:policy` (baseline) | `fixed` | 55.60% | 63.13% |
+| 1: `question:policy` (baseline) | `stop_0.5` | 52.80% | 60.25% |
+| 2: `gap:policy` | `fixed` | 70.60% | 78.97% |
+| 2: `gap:policy` | `stop_0.5` | 65.00% | 72.83% |
+| 2: `gap:policy` | `llm_stop` | **71.00%** | **79.10%** |
+| 3: `question:gap` | `fixed` | 53.40% | 61.74% |
+| 3: `question:gap` | `llm_stop` | 52.80% | 61.44% |
+| 4: `gap:gap` | `fixed` | 69.60% | 77.93% |
+| 4: `gap:gap` | `llm_stop` | 69.20% | 77.57% |
+| 5: `rewrite:policy` (control) | `fixed` | **72.20%** | **80.01%** |
+| 5: `rewrite:policy` (control) | `stop_0.5` | 65.60% | 73.78% |
+| 6: `oracle_gap:policy` (upper bound) | `fixed` | 76.80% | 86.18% |
+| 6: `oracle_gap:policy` (upper bound) | `stop_0.5` | 69.20% | 78.19% |
