@@ -3,6 +3,7 @@
 ## Reproducing our results (Google Colab)
 
 Nothing is retrained. Every notebook loads the trained retrieval policies from the pinned Hugging Face release (`KishPrak/openqa-aiso-retrieval`) and only adds LLM calls ([a simplified MIGRES](https://arxiv.org/abs/2404.14043)): from hop 1 onward, the LLM states what information is missing, writes a short query for it, and suggests `bm25` or `dense`.
+| Numbers differ slightly from ours | Expected: Gemini replies are not perfectly repeatable. Our submitted prediction files are the reference result |
 
 | Notebook | Reproduces | Questions |
 |---|---|---|
@@ -57,6 +58,61 @@ Nothing is retrained. Every notebook loads the trained retrieval policies from t
 
 3. First run: **Runtime → Run all**. Later runs: re-run sections **1, 8, 9, 10** only.
 4. Section 9 runs the official script on each `data/dev_predictions/pred_*.json` and shows answer EM / F1. Section 10 saves everything to Google Drive.
+
+
+## What the Dev notebook saves
+
+All outputs go to `data/` inside the code folder. Section 10 copies the important ones to Google Drive (`MyDrive/openqa_dev_predictions/`). In every file name:
+- `<setting>` is the setting, e.g. `gap_policy` for `gap:policy`
+- `<variant>` is `fixed` (all 3 hops) or `llm_stop` (stops early when the LLM says the evidence is sufficient)
+- `<N>` is the number of Dev questions run, e.g. `1000`
+
+### `data/dev_predictions/`: results
+
+| File | What it is | Who needs it |
+|---|---|---|
+| `pred_<setting>_<variant>_<N>.json` | **The predictions**, in the official HotpotQA format: `{"answer": {id: answer}, "sp": {id: [[title, sentence_index], ...]}}`. One file per setting | **Submission**; input to the official script |
+| `gold_dev_<N>.json` | The same N Dev questions with their gold answers and supporting facts (a slice of the official Dev file) | The official script. It divides by the number of gold questions, so a partial run needs a matching gold file |
+| `records_<setting>_<variant>_<N>.jsonl` | One line per question with full detail (see below). Also lets an interrupted run resume: finished questions are skipped | Analysis, resuming |
+| `report_<variant>_<N>.json` | Run summary per setting (see below) | Quick checks |
+
+**Fields in each `records_*.jsonl` line**
+
+| Field | Meaning |
+|---|---|
+| `id`, `question` | Dev question ID and text |
+| `answer`, `sp` | Predicted answer and supporting sentences (same as in the `pred_` file) |
+| `reader_parsed` | `true` if the reader LLM's reply was valid JSON |
+| `passage_ids` | Passages retrieved and shown to the reader |
+| `gold_ids`, `gold_found`, `all_gold_found` | Gold passages for the question, how many were retrieved, and whether all of them were |
+| `hops` | Number of searches made (at most 3) |
+| `query_status` | For each search after the first: `ok` (LLM query used), `original` (setting does not use the LLM), or why the LLM query was rejected and the original query used instead |
+
+**Fields in `report_*.json`**
+
+| Field | Meaning |
+|---|---|
+| `all_gold_found` | Fraction of questions where every gold passage was retrieved (retrieval recall) |
+| `mean_passages` | Average number of passages shown to the reader |
+| `missing_questions` | Questions that failed (e.g. API error) and are not in the prediction file. Should be **0**; if not, re-run section 8 |
+| `reader_parse_failures` | Reader replies that were not valid JSON (answer left empty) |
+| `api_calls` | Real (paid) API calls in this run; cached replies are not counted |
+
+### `data/llm_cache/`: saved LLM replies
+
+| File | What it is |
+|---|---|
+| `<model>.jsonl` | Replies from the missing-information (gap) and rewrite LLM |
+| `reader_<model>.jsonl` | Replies from the reader LLM that writes the final answer |
+
+Each line is `{"key": hash of the prompt, "response": reply}`. If the same prompt comes up again, the saved reply is used at no cost. That's why re-running or resuming is cheap, and why `llm_stop` reuses the `fixed` run's gap replies.
+
+### `data/dev_pool/`: retrieval corpus with the Dev paragraphs added
+
+The released
+
+
+
 
 ### Cost and time
 
