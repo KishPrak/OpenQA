@@ -1,0 +1,14 @@
+python-dotenv==1.2.4
+pyarrow==26.0.1
+huggingface_hub==2.7.0
+tantivy==0.27.0
+faiss-cpu==1.16.1
+numpy==2.5.5
+tqdm==4.70.1
+tqdm==4.70.1
+sentence-transformers==6.3.0
+transformers==5.27.1
+#match this to the PyTorch install for your GPU
+torch==2.11.0
+scikit-learn==1.10.0
+joblib==1.6.0
